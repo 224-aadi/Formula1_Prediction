@@ -76,7 +76,7 @@ class LiveBuilder:
         race = next((race for race in get_schedule(season) if race["round"] == rnd), None)
         if race is None:
             raise ValueError(f"No scheduled race found for {season} Round {rnd}.")
-        return {**race, "source": "jolpica"}
+        return {**race, "source": "fallback" if race.get("source") == "official_2027_snapshot" else "jolpica"}
         
     def _get_last_known_form(self, target_season: int, target_round: int) -> tuple[pd.DataFrame, pd.DataFrame, str]:
         """Extracts the most recent rolling form values for every driver and team strictly BEFORE the target race."""

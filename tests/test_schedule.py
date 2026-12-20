@@ -115,3 +115,56 @@ def test_qualifying_keeps_race_name_and_22_driver_grid(monkeypatch):
     frame = builder.fetch_live_qualifying(2026, 16)
     assert len(frame) == 22
     assert frame["raceName"].unique().tolist() == ["Bahrain Grand Prix in Malaysia"]
+
+
+def test_official_2027_fallback_when_upstream_has_not_published(monkeypatch):
+    monkeypatch.setattr(JolpicaClient, "get_json", lambda *args, **kwargs: {
+        "MRData": {"RaceTable": {"Races": []}},
+    })
+    races = schedule.get_schedule(2027)
+    assert len(races) == 24
+    assert races[0]["raceName"] == "Bahrain Grand Prix"
+    assert races[0]["startTime"] == "2027-03-14T15:00:00+00:00"
+    assert races[0]["source"] == "official_2027_snapshot"
+    assert races[21]["startTime"] == "2027-11-21T04:00:00+00:00"
+    assert schedule.get_schedule(2028) == []
+
+
+def test_2027_live_provider_takes_precedence(monkeypatch):
+    monkeypatch.setattr(JolpicaClient, "get_json", lambda *args, **kwargs: {
+        "MRData": {"RaceTable": {"Races": [race(1, "2027-03-14", "16:00:00Z", "Updated Bahrain")]}},
+    })
+    assert schedule.get_schedule(2027)[0]["startTime"] == "2027-03-14T16:00:00+00:00"
+
+
+@pytest.mark.parametrize("now, target", [
+    ("2026-12-20T20:42:00+00:00", "2027_1"),
+    ("2027-01-01T00:00:00+00:00", "2027_1"),
+    ("2027-03-14T15:00:00+00:00", "2027_2"),
+])
+def test_next_race_rolls_over_by_utc_clock(monkeypatch, calendar, now, target):
+    from f1outcome.data.calendar_2027 import official_2027_schedule
+    monkeypatch.setattr(app_module, "utc_now", lambda: datetime.fromisoformat(now))
+    monkeypatch.setattr(app_module, "get_schedule",
+                        lambda season: calendar if season == 2026 else official_2027_schedule())
+    client = TestClient(app_module.app)
+    assert client.get("/schedule/next").json()["raceId"] == target
+    assert client.get("/schedule/next?season=2026").status_code == 404
+
+
+def test_unscoped_next_prediction_preserves_calendar_season(monkeypatch, calendar):
+    from f1outcome.data.calendar_2027 import official_2027_schedule
+    monkeypatch.setattr(app_module, "utc_now", lambda: datetime(2026, 12, 20, tzinfo=timezone.utc))
+    monkeypatch.setattr(app_module, "get_schedule",
+                        lambda season: calendar if season == 2026 else official_2027_schedule())
+    predict = Mock(return_value={
+        "raceId": "2027_1", "order": [], "alpha": 5, "p_dnf_cap": .3,
+        "mode": "subtract_cap", "prediction_type": "pre_qualifying_forecast",
+        "sources": {}, "warnings": [], "form_cutoff_raceId": "2026_17",
+    })
+    monkeypatch.setattr(app_module, "predict_live", predict)
+    response = TestClient(app_module.app).get("/predict/next")
+    assert response.status_code == 200
+    assert response.json()["raceName"] == "Bahrain Grand Prix"
+    predict.assert_called_once_with(season=2027, round=1, mode="subtract_cap",
+                                    allow_prequalifying=True)

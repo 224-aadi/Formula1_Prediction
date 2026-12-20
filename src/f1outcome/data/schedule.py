@@ -5,6 +5,7 @@ import os
 import tempfile
 
 from f1outcome.config import SETTINGS
+from f1outcome.data.calendar_2027 import official_2027_schedule
 from f1outcome.data.jolpica import JolpicaClient
 
 
@@ -18,8 +19,11 @@ def get_schedule(season: int) -> list[dict]:
         SETTINGS.jolpica_base, cache_root / "schedule", cache_ttl_s=300, max_retries=1,
     )
     payload = client.get_json(f"{season}.json", params={"limit": 100})
+    rows = payload["MRData"]["RaceTable"]["Races"]
+    if season == 2027 and not rows:
+        return official_2027_schedule()
     races = []
-    for race in payload["MRData"]["RaceTable"]["Races"]:
+    for race in rows:
         circuit = race.get("Circuit") or {}
         # Unknown start times are treated conservatively: never select a race
         # from an earlier date or silently invent a start time on race day.
@@ -33,8 +37,9 @@ def get_schedule(season: int) -> list[dict]:
             "raceName": race["raceName"], "date": date, "startTime": start.isoformat(),
             "circuitId": circuit.get("circuitId"), "circuitName": circuit.get("circuitName"),
             "country": (circuit.get("Location") or {}).get("country"),
+            "source": "jolpica",
         })
-    return sorted(races, key=lambda race: race["startTime"])
+    return sorted(races, key=lambda race: datetime.fromisoformat(race["startTime"]))
 
 
 def next_race(races: list[dict], now: datetime) -> dict | None:

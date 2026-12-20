@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional, List
+import json
 import traceback
 
 import numpy as np
@@ -80,6 +81,7 @@ class MetaResponse(BaseModel):
     p_dnf_cap: float
     mode: str
     dataset: str
+    training: dict | None = None
 
 
 class RaceInfo(BaseModel):
@@ -177,6 +179,13 @@ def health():
 
 @app.get("/meta", response_model=MetaResponse)
 def meta():
+    try:
+        manifest = json.loads((RANKER_PATH.parent / "data_manifest.json").read_text(encoding="utf-8"))
+        training = {key: manifest.get(key) for key in (
+            "generated_at", "rows", "seasons", "latest_season", "latest_round",
+        )}
+    except (OSError, ValueError, AttributeError):
+        training = None
     return {
         "ranker_path": str(RANKER_PATH),
         "dnf_raw_path": str(DNF_RAW_PATH),
@@ -185,6 +194,7 @@ def meta():
         "p_dnf_cap": P_DNF_CAP,
         "mode": MODE,
         "dataset": str(DATASET_PATH),
+        "training": training,
     }
 
 
@@ -370,19 +380,35 @@ def predict_live(
     }
 
 
+def resolve_upcoming_race(season: int | None) -> tuple[dict, list[dict]]:
+    now = utc_now()
+    current = now.year if season is None else season
+    schedule = scheduled_races(current)
+    target = next_race(schedule, now)
+    if target is None and season is None:
+        following = scheduled_races(current + 1)
+        target = next_race(following, now)
+        schedule = schedule + following
+    if target is None:
+        scope = f"in {season}" if season is not None else "in the published calendar"
+        raise HTTPException(status_code=404, detail=f"No upcoming race scheduled {scope}.")
+    return target, schedule
+
+
+@app.get("/schedule/next")
+def next_race_schedule(season: int | None = Query(default=None, ge=1950)):
+    target, _ = resolve_upcoming_race(season)
+    return target
+
+
 @app.get("/predict/next", response_model=PredictLiveResponse)
 def predict_next(
     season: int | None = Query(default=None, ge=2024),
     mode: str = Query(default=MODE, pattern="^(subtract|subtract_cap)$"),
 ):
-    now = utc_now()
-    target_season = int(season) if season is not None else now.year
-    schedule = scheduled_races(target_season)
-    target = next_race(schedule, now)
-    if target is None:
-        raise HTTPException(status_code=404, detail=f"No upcoming race scheduled in {target_season}.")
+    target, schedule = resolve_upcoming_race(season)
     result = predict_live(
-        season=target_season,
+        season=target["season"],
         round=target["round"],
         mode=mode,
         allow_prequalifying=True,

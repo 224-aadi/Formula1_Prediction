@@ -33,25 +33,30 @@ class JolpicaClient:
         ):
             return json.loads(fpath.read_text(encoding="utf-8"))
 
-        self._sleep_if_needed()
         url = f"{self.base_url}/{path.lstrip('/')}"
         for attempt in range(self.max_retries + 1):
-            r = self.session.get(url, params=params, timeout=30)
-            self._last_call = time.time()
-            if r.status_code != 429:
-                break
-
-            retry_after = r.headers.get("retry-after")
-            if retry_after:
-                try:
-                    sleep_for = float(retry_after)
-                except ValueError:
-                    sleep_for = self.min_interval_s * (attempt + 2)
+            self._sleep_if_needed()
+            retry_after = 0.0
+            try:
+                r = self.session.get(url, params=params, timeout=30)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == self.max_retries:
+                    raise
             else:
-                sleep_for = max(2.0, self.min_interval_s * (2 ** attempt))
-            time.sleep(sleep_for)
+                if r.status_code not in {429, 500, 502, 503, 504}:
+                    break
+                if attempt == self.max_retries:
+                    r.raise_for_status()
+                try:
+                    retry_after = float(r.headers.get("retry-after", 0))
+                except (TypeError, ValueError):
+                    pass
+                if retry_after > 30:
+                    r.raise_for_status()
+            finally:
+                self._last_call = time.time()
+            time.sleep(min(30.0, max(2.0, self.min_interval_s * 2**attempt, retry_after)))
 
-        # If you hit 429s you’re over the rate limit :contentReference[oaicite:4]{index=4}
         r.raise_for_status()
         data = r.json()
         fpath.write_text(json.dumps(data), encoding="utf-8")

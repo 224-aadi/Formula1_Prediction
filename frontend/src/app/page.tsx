@@ -14,6 +14,7 @@ type ScoredDriver = {
   p_dnf: number;
   score_adj: number;
 };
+type TrainingMeta = { generated_at?: string; seasons?: number[]; latest_season?: number; latest_round?: number };
 type PredictionResponse = {
   raceId: string;
   raceName?: string | null;
@@ -155,9 +156,20 @@ const TEAMS_BY_SEASON: Record<number, Record<string, DriverInfo>> = {
   },
 };
 
-const td = (id: string, yr: number): DriverInfo => {
-  const seasonMap = TEAMS_BY_SEASON[yr] || TEAMS_BY_SEASON[2026];
-  return seasonMap[id] || { team: "Unknown", color: "#3F3F46", accent: "#71717A", num: 0 };
+// Formula 1's confirmed 2027 grid; do not inherit unverified car numbers.
+const GRID_2027: Record<string, string> = {
+  antonelli: "antonelli", russell: "russell", hamilton: "hamilton", leclerc: "leclerc",
+  max_verstappen: "max_verstappen", hadjar: "hadjar", norris: "norris", piastri: "piastri",
+  lawson: "lawson", arvid_lindblad: "arvid_lindblad", lindblad: "arvid_lindblad",
+  gasly: "gasly", colapinto: "colapinto", bearman: "bearman", rafael_camara: "bearman",
+  hulkenberg: "hulkenberg", bortoleto: "bortoleto", sainz: "sainz", albon: "albon",
+  alonso: "alonso", stroll: "stroll", perez: "perez", bottas: "bottas",
+};
+
+const td = (id: string, yr: number | null): DriverInfo => {
+  const palette = yr === 2027 ? TEAMS_BY_SEASON[2026][GRID_2027[id]] : undefined;
+  if (palette) return { ...palette, num: id === "antonelli" ? 12 : 0 };
+  return TEAMS_BY_SEASON[yr ?? 0]?.[id] || { team: "Unknown", color: "#3F3F46", accent: "#71717A", num: 0 };
 };
 const fmt = (id: string) => id.split("_").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
 
@@ -243,13 +255,14 @@ function Source({ label, on }: { label: string; on: boolean }) {
 
 /* ═══════════════ MAIN ═══════════════ */
 export default function Home() {
+  const [training, setTraining] = useState<TrainingMeta | null>(null);
   const [data, setData] = useState<PredictionResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingRaces, setLoadingRaces] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [season, setSeason] = useState(2026);
+  const [season, setSeason] = useState<number | null>(null);
   const [round, setRound] = useState(1);
-  const [availableSeasons, setAvailableSeasons] = useState<number[]>([2026, 2025, 2024]);
+  const [availableSeasons, setAvailableSeasons] = useState<number[]>([]);
   const [races, setRaces] = useState<UiRace[]>([]);
   const [calendarNotice, setCalendarNotice] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -260,11 +273,15 @@ export default function Home() {
   const [backtest, setBacktest] = useState<BacktestResponse | null>(null);
   const [btLoading, setBtLoading] = useState(false);
 
-  const race = races.find((r) => r.round === round);
+  const visibleRaces = races.filter((r) => r.season === season);
+  const race = visibleRaces.find((r) => r.round === round);
+  const canPredict = (r: UiRace | undefined) => !!r && !!(
+    r.hasData || (r.startTime && Date.parse(r.startTime) > Date.now())
+  );
   const predictedRound = data ? Number(data.raceId.split("_")[1] || round) : round;
   const displayRace = data
     ? races.find((r) => r.raceId === data.raceId) || raceDetails({
-        season,
+        season: Number(data.raceId.split("_")[0]),
         round: predictedRound,
         raceId: data.raceId,
         raceName: data.raceName || data.raceId,
@@ -283,19 +300,31 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_BASE}/meta`, { cache: "no-store", signal: controller.signal })
+      .then(async (r) => { if (r.ok) setTraining((await r.json()).training ?? null); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     async function loadSeasons() {
       try {
-        const res = await fetch(`${API_BASE}/races`);
-        if (!res.ok) throw new Error(`Failed to load seasons (${res.status})`);
-        const all: RaceInfo[] = await res.json();
-        if (cancelled) return;
         const currentYear = new Date().getUTCFullYear();
-        const years = Array.from(new Set([currentYear, ...all.map((r) => r.season)])).sort((a, b) => b - a);
-        if (years.length) {
-          setAvailableSeasons(years);
-          setSeason(currentYear);
-        }
+        const [history, next] = await Promise.allSettled([
+          fetch(`${API_BASE}/races`).then(async (r) => r.ok ? await r.json() as RaceInfo[] : []),
+          fetch(`${API_BASE}/schedule/next`, { cache: "no-store" })
+            .then(async (r) => r.ok ? await r.json() as RaceInfo : null),
+        ]);
+        if (cancelled) return;
+        const saved = history.status === "fulfilled" ? history.value : [];
+        const upcoming = next.status === "fulfilled" ? next.value : null;
+        const defaultSeason = upcoming?.season ?? currentYear;
+        setAvailableSeasons(Array.from(new Set([currentYear, defaultSeason, ...saved.map((r) => r.season)]))
+          .sort((a, b) => b - a));
+        setSeason(defaultSeason);
+        if (upcoming) setRound(upcoming.round);
       } catch (error: unknown) {
         if (!cancelled) setError(errorMessage(error, "Failed to load race data"));
       }
@@ -307,16 +336,16 @@ export default function Home() {
   useEffect(() => {
     let cancelled = false;
     async function loadRaces() {
+      if (season === null) return;
       setLoadingRaces(true);
-      setError(null);
       setCalendarNotice(null);
       try {
         const [res, scheduleRes] = await Promise.all([
-          fetch(`${API_BASE}/races?season=${season}`),
+          fetch(`${API_BASE}/races?season=${season}`).catch(() => null),
           fetch(`${API_BASE}/schedule?season=${season}`, { cache: "no-store" }).catch(() => null),
         ]);
-        if (!res.ok) throw new Error(`Failed to load ${season} races (${res.status})`);
-        const loaded: RaceInfo[] = await res.json();
+        if (!res?.ok && !scheduleRes?.ok) throw new Error(`Failed to load the ${season} calendar`);
+        const loaded: RaceInfo[] = res?.ok ? await res.json() : [];
         const scheduled: RaceInfo[] = scheduleRes?.ok ? await scheduleRes.json() : [];
         if (cancelled) return;
         if (!scheduleRes?.ok) setCalendarNotice("Live calendar unavailable. Showing saved races only; Next Race will retry the live calendar.");
@@ -325,11 +354,8 @@ export default function Home() {
         const decorated = [...byId.values()].sort((a, b) => a.round - b.round).map(raceDetails);
         setRaces(decorated);
         const upcoming = decorated.find((r) => r.startTime && Date.parse(r.startTime) > Date.now());
-        setRound(upcoming?.round ?? loaded[loaded.length - 1]?.round ?? 1);
-        setData(null);
-        setExpanded(null);
-        setCmp([]);
-        setBacktest(null);
+        setRound((selected) => decorated.some((r) => r.round === selected && r.startTime && Date.parse(r.startTime) > Date.now())
+          ? selected : upcoming?.round ?? loaded[loaded.length - 1]?.round ?? 1);
       } catch (error: unknown) {
         if (!cancelled) setError(errorMessage(error, "Failed to load races"));
       } finally {
@@ -340,16 +366,20 @@ export default function Home() {
     return () => { cancelled = true; };
   }, [season]);
 
-  const predict = useCallback(async (s: number, r: number, kind: "dataset" | "live" | "next" = "dataset") => {
-    setLoading(true); setError(null); setData(null); setExpanded(null);
+  const predict = useCallback(async (s: number | null, r: number, kind: "dataset" | "live" | "next" = "dataset") => {
+    if (kind !== "next" && s === null) return;
+    setLoading(true); setError(null); setData(null); setExpanded(null); setCmp([]); setBacktest(null);
     try {
       const url = kind === "next"
-        ? `${API_BASE}/predict/next?season=${s}`
+        ? `${API_BASE}/predict/next`
         : `${API_BASE}/predict/${kind === "live" ? "live" : "from_parquet"}?season=${s}&round=${r}`;
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) { const e = await res.json().catch(() => ({ detail: "API Error" })); throw new Error(e.detail || `HTTP ${res.status}`); }
       const payload: PredictionResponse = await res.json();
-      setRound(Number(payload.raceId.split("_")[1]));
+      const [resultSeason, resultRound] = payload.raceId.split("_").map(Number);
+      setSeason(resultSeason);
+      setAvailableSeasons((years) => [...new Set([...years, resultSeason])].sort((a, b) => b - a));
+      setRound(resultRound);
       setData({
         ...payload,
         sources: payload.sources || { ergast: kind === "live", fastf1: false, dataset_form: true },
@@ -400,7 +430,7 @@ export default function Home() {
             {/* Season Tabs */}
             <div className="flex gap-1 bg-zinc-900/60 p-1 rounded-xl border border-white/5">
               {availableSeasons.map((y) => (
-                <button key={y} disabled={loading} onClick={() => { setSeason(y); setRound(1); setData(null); }}
+                <button key={y} disabled={loading} onClick={() => { setSeason(y); setRound(0); setData(null); setError(null); setCmp([]); setBacktest(null); }}
                   className={`px-4 py-2 rounded-lg text-xs font-bold transition-all ${season === y ? "bg-red-600 text-white shadow-lg shadow-red-900/30" : "text-zinc-500 hover:text-white hover:bg-zinc-800"}`}>
                   {y}
                 </button>
@@ -427,7 +457,7 @@ export default function Home() {
               {calOpen && (
                 <div className="absolute top-full left-0 right-0 mt-2 bg-[#18181B] border border-white/10 rounded-2xl overflow-hidden animate-fade-in" style={{ zIndex: 9999, boxShadow: "0 25px 60px rgba(0,0,0,0.8)" }}>
                   <div className="max-h-80 overflow-y-auto">
-                    {races.map((r) => (
+                    {visibleRaces.map((r) => (
                       <button key={r.round} onClick={(e) => { e.stopPropagation(); setRound(r.round); setCalOpen(false); }}
                         className={`w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-white/5 transition-colors border-b border-white/5 last:border-0 ${round === r.round ? "bg-red-600/10" : ""}`}>
                         <span className="text-xl flex-shrink-0">{r.flag}</span>
@@ -445,14 +475,14 @@ export default function Home() {
             </div>
 
             {/* Predict Button */}
-            <button onClick={() => predict(season, round, race?.hasData ? "dataset" : "live")} disabled={loading || loadingRaces || !race}
+            <button onClick={() => predict(season, round, race?.hasData ? "dataset" : "live")} disabled={loading || loadingRaces || !canPredict(race)}
               className="px-6 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-95 text-white font-black text-sm uppercase tracking-wider transition-all disabled:opacity-40 animate-pulse-glow flex-shrink-0 flex items-center gap-2">
               {loading ? <><div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" /> Computing</> : <>
                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
                 Predict
               </>}
             </button>
-            <button onClick={() => predict(season, round, "next")} disabled={loading || loadingRaces}
+            <button onClick={() => predict(season, round, "next")} disabled={loading}
               className="px-5 py-2.5 rounded-xl border border-white/10 bg-zinc-900/70 hover:bg-zinc-800 active:scale-95 text-zinc-200 font-black text-sm uppercase tracking-wider transition-all disabled:opacity-40 flex-shrink-0">
               Next Race
             </button>
@@ -714,7 +744,7 @@ export default function Home() {
                           </div>
                           {/* Driver */}
                           <div className="flex items-center gap-2.5 flex-1 min-w-0">
-                            <span className="text-base font-black tabular-nums" style={{ color: t.accent }}>{t.num}</span>
+                            <span className="text-base font-black tabular-nums" style={{ color: t.accent }}>{t.num || "—"}</span>
                             <div className="min-w-0">
                               <div className="text-sm font-bold text-white truncate">{fmt(driver.driverId)}</div>
                               <div className="text-[10px] text-zinc-600">{t.team}</div>
@@ -783,7 +813,7 @@ export default function Home() {
                     return (
                       <button key={d.driverId} onClick={() => toggleCmp(d.driverId)}
                         className={`p-3 rounded-xl text-left transition-all border ${on ? "border-white/30 bg-white/10 scale-[1.02]" : "border-white/5 bg-zinc-900/30 hover:bg-zinc-800/50"}`}>
-                        <div className="text-lg font-black tabular-nums leading-none" style={{ color: t.accent }}>{t.num}</div>
+                        <div className="text-lg font-black tabular-nums leading-none" style={{ color: t.accent }}>{t.num || "—"}</div>
                         <div className="text-xs font-bold text-white mt-1">{fmt(d.driverId)}</div>
                         <div className="text-[10px] text-zinc-600">{t.team}</div>
                       </button>
@@ -803,7 +833,7 @@ export default function Home() {
                           <div key={driver.driverId} className="p-5 rounded-2xl border bg-zinc-900/40 racing-shimmer"
                             style={{ borderColor: `${t.accent}30` }}>
                             <div className="flex items-center gap-3 mb-5">
-                              <div className="w-12 h-12 rounded-xl flex items-center justify-center text-xl font-black" style={{ background: `${t.color}40`, color: t.accent }}>{t.num}</div>
+                              <div className="w-12 h-12 rounded-xl flex items-center justify-center text-xl font-black" style={{ background: `${t.color}40`, color: t.accent }}>{t.num || "—"}</div>
                               <div>
                                 <div className="text-lg font-bold">{fmt(driver.driverId)}</div>
                                 <div className="text-[10px] text-zinc-500">{t.team}</div>
@@ -879,7 +909,7 @@ export default function Home() {
               <div className="space-y-4 animate-fade-in-up">
                 <p className="text-xs text-zinc-500">Live {season} calendar with saved historical races. Next Race follows the scheduled start time and upgrades automatically when qualifying is posted.</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {races.map((r) => {
+                  {visibleRaces.map((r) => {
                     return (
                       <div key={r.round}
                         className="p-4 rounded-xl border border-white/5 bg-zinc-900/40 transition-all hover:scale-[1.01]">
@@ -900,8 +930,8 @@ export default function Home() {
                           <div className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-950/50 text-emerald-400">
                             {r.hasData ? "COMPLETED DATA" : r.startTime && Date.parse(r.startTime) > Date.now() ? "UPCOMING" : "DATA PENDING"}
                           </div>
-                          <button onClick={() => { setRound(r.round); setTab("grid"); predict(season, r.round, r.hasData ? "dataset" : "live"); }}
-                            className="flex items-center gap-1 px-3 py-1 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-400 hover:text-white text-[10px] font-bold transition-all">
+                          <button disabled={loading || !canPredict(r)} onClick={() => { setRound(r.round); setTab("grid"); predict(season, r.round, r.hasData ? "dataset" : "live"); }}
+                            className="flex items-center gap-1 px-3 py-1 rounded-lg disabled:opacity-40 bg-red-600/20 hover:bg-red-600 text-red-400 hover:text-white text-[10px] font-bold transition-all">
                             <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
                             Predict
                           </button>
@@ -1122,7 +1152,7 @@ export default function Home() {
               </div>
               <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-zinc-900/60 border border-white/5 hover:border-orange-900/50 transition-colors">
                 <div className="w-2 h-2 rounded-full bg-orange-500" />
-                <span className="text-zinc-400">2019-2026 Training Data</span>
+                <span className="text-zinc-400">{training?.latest_season && training?.latest_round ? `Trained through ${training.latest_season} · Round ${training.latest_round}` : "Historical Training Data"}</span>
               </div>
               <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-zinc-900/60 border border-white/5 hover:border-emerald-900/50 transition-colors">
                 <div className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -1145,7 +1175,7 @@ export default function Home() {
       <footer className="border-t border-white/5 mt-16">
         <div className="max-w-7xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between text-[10px] text-zinc-700 gap-2">
           <span>F1 Oracle Lab &middot; Powered by LightGBM + FastF1 Telemetry + Isotonic Calibration</span>
-          <Tip text="The model was trained on refreshed 2019-2026 F1 data with strict time-series features to reduce leakage.">
+          <Tip text="The model uses historical race data. Before qualifying, forecasts use neutral grid inputs and the latest available form; the forecast is not a prediction guarantee.">
             <span className="underline decoration-dotted cursor-help">How does this work?</span>
           </Tip>
         </div>

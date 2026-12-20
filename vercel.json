@@ -12,7 +12,7 @@
   ],
   "routes": [
     {
-      "src": "/schedule",
+      "src": "/schedule(/.*)?",
       "dest": "/api/index.py"
     },
     {

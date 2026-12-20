@@ -7,6 +7,7 @@ on:
       - '.github/workflows/update_dataset.yml'
       - 'scripts/refresh_production.py'
       - 'src/f1outcome/data/**'
+      - 'src/f1outcome/models/**'
       - 'uv.lock'
       - 'pyproject.toml'
   schedule:
