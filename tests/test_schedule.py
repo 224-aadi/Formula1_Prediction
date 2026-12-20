@@ -168,3 +168,21 @@ def test_unscoped_next_prediction_preserves_calendar_season(monkeypatch, calenda
     assert response.json()["raceName"] == "Bahrain Grand Prix"
     predict.assert_called_once_with(season=2027, round=1, mode="subtract_cap",
                                     allow_prequalifying=True)
+
+
+@pytest.mark.parametrize(("rnd", "official_start"), [
+    (7, "2027-05-23T19:00:00+00:00"),
+    (8, "2027-06-06T13:00:00+00:00"),
+    (9, "2027-06-20T14:00:00+00:00"),
+    (10, "2027-07-04T14:00:00+00:00"),
+    (19, "2027-10-24T20:00:00+00:00"),
+])
+def test_official_calendar_preserves_venue_local_start(rnd, official_start):
+    from datetime import timedelta
+    from f1outcome.data.calendar_2027 import official_2027_schedule
+
+    races = official_2027_schedule()
+    start = datetime.fromisoformat(official_start)
+    assert races[rnd - 1]["startTime"] == official_start
+    assert schedule.next_race(races, start - timedelta(seconds=1))["round"] == rnd
+    assert schedule.next_race(races, start)["round"] == rnd + 1

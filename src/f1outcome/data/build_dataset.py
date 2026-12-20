@@ -29,6 +29,16 @@ def _parse_time_to_ms(t: str):
     except Exception:
         return None
 
+# Preserve only inputs when replaying the feature pipeline with newly fetched races.
+# Let the builder recalculate every target and historical rolling feature.
+SEED_COLUMNS = [
+    "season", "round", "raceName", "driverId", "givenName", "familyName",
+    "constructorName", "constructorId", "grid", "finishPosition", "points", "status",
+    "circuitId", "qualiBestMs", "qualiPos", "track_sc_prob", "is_wet_race",
+    "q_s1_gap", "q_s2_gap", "q_s3_gap", "fp_longrun_gap",
+]
+
+
 @dataclass
 class DatasetBuilder:
     client: JolpicaClient
@@ -82,10 +92,22 @@ class DatasetBuilder:
                 "qualiBestMs": best,
                 "qualiPos": _to_int(r.get("position")),
             })
-        return pd.DataFrame(rows)
+        return pd.DataFrame(rows, columns=["season", "round", "driverId", "qualiBestMs", "qualiPos"])
 
-    def build(self, seasons: List[int], form_window: int = 5, use_fastf1: bool = False, fastf1_cache_dir: Path | None = None) -> pd.DataFrame:
+    def build(
+        self, seasons: List[int], form_window: int = 5, use_fastf1: bool = False,
+        fastf1_cache_dir: Path | None = None, seed: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
         all_rows = []
+        saved_rounds = {}
+        if seed is not None:
+            saved_rounds = {
+                (int(season), int(rnd)): group.reindex(columns=SEED_COLUMNS)
+                for (season, rnd), group in seed.groupby(["season", "round"])
+                if season in seasons
+            }
+        refresh_round = max(saved_rounds, default=None)
+        reused = fetched = 0
         fastf1_ok = 0
         fastf1_fail = 0
         last_heartbeat = time.time()
@@ -93,10 +115,17 @@ class DatasetBuilder:
         for season in seasons:
             use_fastf1_for_season = use_fastf1 and int(season) >= 2018
             consec_fail = 0
-            rounds = self.get_season_rounds(season)
+            rounds = sorted(set(self.get_season_rounds(season)) |
+                            {rnd for saved_season, rnd in saved_rounds if saved_season == season})
             pbar = tqdm(rounds, desc=f"Season {season}", unit="round")
 
             for rnd in pbar:
+                key = (season, rnd)
+                saved = saved_rounds.get(key)
+                if saved is not None and key != refresh_round:
+                    all_rows.append(saved)
+                    reused += 1
+                    continue
                 # heartbeat every ~15s even if things are slow
                 now = time.time()
                 if now - last_heartbeat > 15:
@@ -105,11 +134,18 @@ class DatasetBuilder:
 
                 res = self.fetch_round_results(season, rnd)
                 if res.empty:
+                    if saved is not None:
+                        raise ValueError(f"Provider no longer returns saved results for {season} round {rnd}.")
                     pbar.set_postfix_str("results=empty")
                     continue
 
+                if saved is not None and not set(saved["driverId"]).issubset(res["driverId"]):
+                    raise ValueError(f"Provider returned incomplete results for {season} round {rnd}.")
                 qua = self.fetch_round_qualifying(season, rnd)
-                df = res.merge(qua, on=["season", "round", "driverId"], how="left")
+                if qua.empty and saved is not None:
+                    qua = saved[["season", "round", "driverId", "qualiBestMs", "qualiPos"]]
+                df = res.merge(qua, on=["season", "round", "driverId"], how="left", validate="one_to_one")
+                fetched += 1
 
                 # --- NEW: Chaos & Weather Features ---
                 sc_heavy_circuits = {"monaco", "marina_bay", "baku", "jeddah", "albert_park", "miami", "las_vegas", "zandvoort"}
@@ -189,6 +225,7 @@ class DatasetBuilder:
         all_rows = [df for df in all_rows if df is not None and not df.empty]
         if not all_rows:
             return pd.DataFrame()
+        print(f"[post] reused {reused} completed races and fetched {fetched} race result sets.")
         print(f"[post] collected {len(all_rows)} non-empty race frames; concatenating...")
         data = pd.concat(all_rows, ignore_index=True)
         print(f"[post] concatenated rows={len(data):,}; computing rolling form features...")

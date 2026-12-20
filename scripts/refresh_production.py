@@ -25,6 +25,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--form-window", type=int, default=5)
     parser.add_argument("--use-fastf1", action="store_true")
     parser.add_argument("--fastf1-cache", default=str(SETTINGS.raw_dir / "fastf1_cache"))
+    parser.add_argument("--full-rebuild", action="store_true", help="Refetch all historical rounds.")
     return parser.parse_args()
 
 
@@ -61,19 +62,25 @@ def main() -> None:
         cache_ttl_s=3600,
     )
     builder = DatasetBuilder(client)
+    dataset_path = SETTINGS.processed_dir / "final_hybrid_dataset.parquet"
+    previous = pd.read_parquet(dataset_path) if dataset_path.exists() else None
+    # Use the last verified historical results rather than refetching ~160
+    # unchanged races each week. Explicit full rebuilds still support repairs
+    # to archived data or a change in the source feature set.
+    seed = None if args.full_rebuild or args.use_fastf1 else previous
     df = builder.build(
         seasons,
         form_window=args.form_window,
         use_fastf1=args.use_fastf1,
         fastf1_cache_dir=Path(args.fastf1_cache),
+        seed=seed,
     )
     if df.empty:
         raise SystemExit("No completed race data was fetched; refusing to overwrite production artifacts.")
 
     df = df.sort_values(["season", "round", "finishPosition"], na_position="last").reset_index(drop=True)
-    dataset_path = SETTINGS.processed_dir / "final_hybrid_dataset.parquet"
-    if dataset_path.exists():
-        previous = pd.read_parquet(dataset_path, columns=["season", "round"])
+    if previous is not None:
+        previous = previous[["season", "round"]]
         previous = previous[previous["season"].isin(seasons)]
         old_races = set(map(tuple, previous.drop_duplicates().to_numpy()))
         new_races = set(map(tuple, df[["season", "round"]].drop_duplicates().to_numpy()))

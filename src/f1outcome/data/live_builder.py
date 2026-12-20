@@ -93,20 +93,40 @@ class LiveBuilder:
             
         last_race_id = str(hist["raceId"].iloc[-1])
         
-        # Get the VERY LAST row for each driver
-        last_driver = hist.drop_duplicates(subset=["driverId"], keep="last").copy()
-        driver_form = last_driver[[
-            "driverId", "driverFormAvgFinish", "driverFormAvgPoints", 
-            "driver_dnf_rate", "driver_mech_dnf_rate"
-        ]]
-        
-        # Get the VERY LAST row for each constructor
-        last_team = hist.drop_duplicates(subset=["constructorId"], keep="last").copy()
-        team_form = last_team[[
-            "constructorId", "teamFormAvgFinish", "teamFormAvgPoints",
-            "team_dnf_rate", "team_mech_dnf_rate"
-        ]]
-        
+        # Training rows hold shifted, pre-race features. Reusing the latest
+        # row would drop that race's result from the next forecast. Recompute
+        # the same lookback windows over outcomes strictly before the target.
+        driver_groups = hist.groupby("driverId", sort=False)
+        driver_form = (
+            driver_groups.tail(5).groupby("driverId", as_index=False)
+            .agg(driverFormAvgFinish=("finishPosition", "mean"),
+                 driverFormAvgPoints=("points", "mean"))
+        )
+        driver_rates = (
+            driver_groups.tail(20).groupby("driverId", as_index=False)
+            .agg(driver_dnf_rate=("is_dnf", "mean"),
+                 driver_mech_dnf_rate=("is_mech_dnf", "mean"))
+        )
+        driver_form = driver_form.merge(driver_rates, on="driverId")
+
+        team_races = (
+            hist.groupby(["constructorId", "season", "round"], as_index=False)
+            .agg(finish=("finishPosition", "mean"), points=("points", "mean"))
+            .sort_values(["season", "round"])
+        )
+        team_form = (
+            team_races.groupby("constructorId", sort=False).tail(5)
+            .groupby("constructorId", as_index=False)
+            .agg(teamFormAvgFinish=("finish", "mean"), teamFormAvgPoints=("points", "mean"))
+        )
+        team_rates = (
+            hist.groupby("constructorId", sort=False).tail(20)
+            .groupby("constructorId", as_index=False)
+            .agg(team_dnf_rate=("is_dnf", "mean"),
+                 team_mech_dnf_rate=("is_mech_dnf", "mean"))
+        )
+        team_form = team_form.merge(team_rates, on="constructorId")
+
         return driver_form, team_form, last_race_id
         
     def fetch_live_qualifying(self, season: int, rnd: int) -> pd.DataFrame:

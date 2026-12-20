@@ -600,7 +600,7 @@ export default function Home() {
             {/* Tab Bar */}
             <div className="flex items-center gap-4">
               <div className="flex gap-1 bg-zinc-900/60 p-1 rounded-xl border border-white/5">
-                {([["grid", "🏁 Prediction"], ["h2h", "⚔️ H2H"], ["calendar", "📅 Calendar"], ["accuracy", "📊 Accuracy"]] as const).map(([key, label]) => (
+                {([["grid", "🏁 Prediction"], ["h2h", "⚔️ H2H"], ["calendar", "📅 Calendar"], ["accuracy", "📊 Historical Fit"]] as const).map(([key, label]) => (
                   <button key={key} onClick={() => {
                     setTab(key);
                     if (key === "accuracy" && !backtest && !btLoading) {
@@ -949,16 +949,15 @@ export default function Home() {
                 {btLoading && (
                   <div className="flex items-center justify-center py-12">
                     <div className="w-6 h-6 border-2 border-red-500 border-t-transparent rounded-full animate-spin" />
-                    <span className="ml-3 text-sm text-zinc-400">Running backtest on {season} season...</span>
+                    <span className="ml-3 text-sm text-zinc-400">Checking historical fit for {season}...</span>
                   </div>
                 )}
                 {!btLoading && !backtest && (
                   <div className="p-8 rounded-2xl bg-zinc-900/40 border border-white/5 text-center">
                     <div className="text-3xl mb-3">📊</div>
-                    <h3 className="text-lg font-bold text-white mb-2">Backtest Unavailable</h3>
+                    <h3 className="text-lg font-bold text-white mb-2">Historical Fit Unavailable</h3>
                     <p className="text-sm text-zinc-500 mb-4 max-w-md mx-auto">
-                      The backend API needs the <code className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 text-xs">/predict/backtest</code> endpoint.
-                      If you just deployed, wait a few minutes for Vercel to rebuild.
+                      There may be no completed races for this season yet, or the results may be temporarily unavailable.
                     </p>
                     <button onClick={() => {
                       setBtLoading(true);
@@ -1045,7 +1044,7 @@ export default function Home() {
                     </div>
 
                     <p className="text-[10px] text-zinc-600 text-center">
-                      Backtest uses the frozen parquet dataset — model predicts each race, then compares against actual finishing order.
+                      These races were part of the model’s training data. The results show historical fit, not how well it predicts unseen races.
                     </p>
                   </>
                 )}
@@ -1141,7 +1140,7 @@ export default function Home() {
             </h3>
             <p className="text-zinc-400 text-sm max-w-lg mb-8">
               AI-powered race predictions using LightGBM, FastF1 telemetry,
-              and 6 years of historical form data with isotonic DNF calibration.
+              and historical form data with isotonic DNF calibration.
             </p>
 
             {/* Feature badges */}
